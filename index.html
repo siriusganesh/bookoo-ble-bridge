@@ -32,7 +32,16 @@
 </style>
 </head>
 <body>
-<h1>Bookoo BLE Bridge</h1>
+<h1>Bookoo BLE Bridge <span class="mono" style="font-size:12px;color:var(--mute)">v3</span></h1>
+<pre id="loaderr" class="mono bad" style="white-space:pre-wrap;margin:0"></pre>
+<script>
+window.addEventListener("error", function (e) {
+  document.getElementById("loaderr").textContent += "load error: " + e.message + " (" + (e.filename || "") + ")\n";
+});
+window.addEventListener("unhandledrejection", function (e) {
+  document.getElementById("loaderr").textContent += "rejection: " + String(e.reason) + "\n";
+});
+</script>
 
 <h2>Environment</h2>
 <table class="mono" id="env"></table>
@@ -76,9 +85,10 @@
 import {
   SERVICE_UUID_128, WEIGHT_CHAR_UUID_128, COMMAND_CHAR_UUID_128, COMMANDS,
   buildCommand, parseWeightPacket, toHex, ShotDetector,
-} from "./protocol.js";
+} from "./protocol.js?v=3";
 
 const $ = (id) => document.getElementById(id);
+$("status").textContent = "Script loaded. Not connected.";
 const logEl = $("log");
 const logLines = [];
 let device = null, cmdChar = null, weightChar = null;
