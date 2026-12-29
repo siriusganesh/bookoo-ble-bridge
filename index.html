@@ -32,7 +32,7 @@
 </style>
 </head>
 <body>
-<h1>Bookoo BLE Bridge <span class="mono" style="font-size:12px;color:var(--mute)">v6</span></h1>
+<h1>Bookoo BLE Bridge <span class="mono" style="font-size:12px;color:var(--mute)">v7</span></h1>
 <pre id="loaderr" class="mono bad" style="white-space:pre-wrap;margin:0"></pre>
 <script>
 window.addEventListener("error", function (e) {
@@ -77,7 +77,10 @@ window.addEventListener("unhandledrejection", function (e) {
   <div class="cell"><b id="ryield">-</b><span>yield (g)</span></div>
   <div class="cell"><b id="rtime">-</b><span>time (s)</span></div>
 </div>
-<p class="mono" style="color:var(--mute)">Dose: weight mode, cup on, zero, fill, wait 0.5 s, lift the cup. Shot: auto mode.</p>
+<p class="mono" id="step" style="color:var(--mute)">Tap Weigh beans to start.</p>
+<div class="row">
+  <button id="weigh" disabled>Weigh beans</button>
+</div>
 
 <h2>Shot detector</h2>
 <p class="mono" id="shot">No shot yet.</p>
@@ -96,9 +99,9 @@ window.addEventListener("unhandledrejection", function (e) {
 
 <script type="module">
 import {
-  SERVICE_UUID_128, WEIGHT_CHAR_UUID_128, COMMAND_CHAR_UUID_128, COMMANDS,
+  SERVICE_UUID_128, WEIGHT_CHAR_UUID_128, COMMAND_CHAR_UUID_128, COMMANDS, MODES,
   buildCommand, parseWeightPacket, toHex, ShotDetector, DoseDetector,
-} from "./protocol.js?v=6";
+} from "./protocol.js?v=7";
 
 const $ = (id) => document.getElementById(id);
 $("status").textContent = "Script loaded. Not connected.";
@@ -108,6 +111,7 @@ let device = null, cmdChar = null, weightChar = null;
 let packets = 0, badSum = 0, windowStart = 0, windowCount = 0, rawShown = 0;
 const detector = new ShotDetector();
 const doseDetector = new DoseDetector();
+let weighing = false; // true from Weigh beans until the page asks for auto mode or a shot starts
 let doseUsed = false; // true after a shot used the dose; the next shot start clears it
 
 // Raw log: one row at most every CSV_INTERVAL_MS. Time is UTC, same clock as the text log.
@@ -145,6 +149,8 @@ function setConnected(on) {
   $("connect").disabled = on;
   $("disconnect").disabled = !on;
   $("next").disabled = true;
+  $("weigh").disabled = !on;
+  weighing = false;
   document.querySelectorAll("[data-cmd]").forEach((b) => (b.disabled = !on));
 }
 
@@ -170,7 +176,11 @@ function onPacket(event) {
     $("csvstat").textContent = `CSV rows: ${csvRows.length}`;
   }
   const dose = doseDetector.push(p, now);
-  if (dose) {
+  if (dose && dose.type === "away" && weighing) {
+    weighing = false;
+    setMode("auto", "Dose saved. Asked for auto mode. Pull the shot.");
+  }
+  if (dose && dose.type === "dose") {
     doseUsed = false;
     $("rdose").textContent = dose.weight.toFixed(1);
     $("ryield").textContent = $("rtime").textContent = "-";
@@ -185,7 +195,9 @@ function onPacket(event) {
     else msg = `shot incomplete: no packets for ${(ev.gapMs / 1000).toFixed(1)} s after ${ev.timerSeconds.toFixed(1)} s, no result`;
     $("shot").textContent = ev.type === "start" ? "Shot running..." : msg;
     $("next").disabled = ev.type === "start";
+    $("weigh").disabled = ev.type === "start"; // no mode change during a shot
     if (ev.type === "start") {
+      weighing = false;
       if (doseUsed) { $("rdose").textContent = "-"; doseUsed = false; }
       $("ryield").textContent = $("rtime").textContent = "-";
     } else if (ev.type === "end") {
@@ -243,6 +255,27 @@ document.querySelectorAll("[data-cmd]").forEach((btn) => btn.addEventListener("c
     log(`sent ${btn.dataset.cmd}: ${toHex(bytes)}`);
   } catch (e) { log(`command error: ${describeError(e)}`); }
 }));
+
+async function setMode(name, step) {
+  try {
+    const bytes = buildCommand(COMMANDS.setMode, MODES[name]);
+    await cmdChar.writeValue(bytes);
+    $("step").textContent = step;
+    log(`sent mode ${name}: ${toHex(bytes)}`);
+    return true;
+  } catch (e) {
+    $("step").textContent = `Mode change to ${name} failed. Use the scale button.`;
+    log(`mode error: ${describeError(e)}`);
+    return false;
+  }
+}
+
+$("weigh").addEventListener("click", async () => {
+  doseDetector.reset();
+  // Next shot sends 07, which would zero the scale with beans in the cup.
+  $("next").disabled = true;
+  weighing = await setMode("singleWeight", "Cup on, zero, fill, wait 1 s, lift the cup.");
+});
 
 // Command 07 takes the scale from "automatic done" to "ready". In "ready" the same
 // command starts a shot, so the button allows one tap per finished shot.

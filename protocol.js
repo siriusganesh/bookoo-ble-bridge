@@ -17,7 +17,12 @@ export const COMMANDS = {
   stopTimer: 0x05,
   resetTimer: 0x06,
   tareAndStart: 0x07,
+  setMode: 0x0c,
 };
+
+// Values for setMode (first data byte). Not in the Mini protocol doc. Taken from the
+// Bookoo app log on a Mini, 2026-12-29 (app 3.8.5).
+export const MODES = { flowRate: 0x00, timer: 0x01, auto: 0x02, singleWeight: 0x05 };
 
 // XOR of all bytes before the checksum byte.
 export function xorChecksum(bytes) {
@@ -164,18 +169,27 @@ export class ShotDetector {
 // In auto mode the scale tares itself, so a cup reads 0 before it is lifted and
 // gives no dose. A running timer or a packet gap clears the held weight.
 //
-// push() returns null or { type: "dose", weight }.
+// push() returns null or one of these events:
+//   dose: weight
+//   away: the cup stayed off the scale for awayMs after a dose. Sent one time per dose.
 export class DoseDetector {
-  constructor({ stableMs = 500, minGrams = 5, maxGrams = 30, liftGrams = 5, maxGapMs = 2000 } = {}) {
+  constructor({ stableMs = 500, minGrams = 5, maxGrams = 30, liftGrams = 5, maxGapMs = 2000, awayMs = 3000 } = {}) {
     this.stableMs = stableMs;
     this.minGrams = minGrams;
     this.maxGrams = maxGrams;
     this.liftGrams = liftGrams;
     this.maxGapMs = maxGapMs;
+    this.awayMs = awayMs;
     this.reset();
   }
 
   reset() {
+    this.waitAway = false;    // a dose was sent, "away" was not
+    this.clearHold();
+  }
+
+  clearHold() {
+    this.awaySince = null;
     this.held = null;         // last still weight in the dose range
     this.stillWeight = null;
     this.stillSince = null;
@@ -184,7 +198,8 @@ export class DoseDetector {
 
   push(packet, nowMs) {
     if (packet.checksumOk === false) return null;
-    if (packet.ms > 0 || (this.lastNow !== null && nowMs - this.lastNow > this.maxGapMs)) this.reset();
+    if (packet.ms > 0) this.reset();
+    else if (this.lastNow !== null && nowMs - this.lastNow > this.maxGapMs) this.clearHold();
     this.lastNow = nowMs;
     if (packet.ms > 0) return null;
 
@@ -192,8 +207,18 @@ export class DoseDetector {
       const weight = this.held;
       this.held = null;
       this.stillSince = null;
-      return weight === null ? null : { type: "dose", weight };
+      if (this.awaySince === null) this.awaySince = nowMs;
+      if (weight !== null) {
+        this.waitAway = true;
+        return { type: "dose", weight };
+      }
+      if (this.waitAway && nowMs - this.awaySince >= this.awayMs) {
+        this.waitAway = false;
+        return { type: "away" };
+      }
+      return null;
     }
+    this.awaySince = null;
     // The scale resolution is 0.1 g, but some packets read 0.01 g low (28.09 for 28.1).
     if (this.stillSince === null || Math.abs(packet.weight - this.stillWeight) > 0.05) {
       this.stillSince = nowMs;

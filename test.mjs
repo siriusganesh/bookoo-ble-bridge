@@ -1,11 +1,17 @@
 // Run: node test.mjs
 import assert from "node:assert/strict";
-import { buildCommand, parseWeightPacket, xorChecksum, ShotDetector, DoseDetector, COMMANDS } from "./protocol.js";
+import { buildCommand, parseWeightPacket, xorChecksum, ShotDetector, DoseDetector, COMMANDS, MODES } from "./protocol.js";
 
 // Command checksum: 03 0A 01 00 00 -> 03^0A^01 = 08
 assert.deepEqual(Array.from(buildCommand(COMMANDS.tare)), [0x03, 0x0a, 0x01, 0x00, 0x00, 0x08]);
 // Tare and start: 03^0A^07 = 0E
 assert.equal(buildCommand(COMMANDS.tareAndStart)[5], 0x0e);
+
+// Mode commands: same bytes as the Bookoo app log.
+assert.deepEqual(Array.from(buildCommand(COMMANDS.setMode, MODES.flowRate)), [3, 10, 12, 0, 0, 5]);
+assert.deepEqual(Array.from(buildCommand(COMMANDS.setMode, MODES.timer)), [3, 10, 12, 1, 0, 4]);
+assert.deepEqual(Array.from(buildCommand(COMMANDS.setMode, MODES.auto)), [3, 10, 12, 2, 0, 7]);
+assert.deepEqual(Array.from(buildCommand(COMMANDS.setMode, MODES.singleWeight)), [3, 10, 12, 5, 0, 0]);
 
 function packet({ ms = 0, weight = 0, flow = 0, battery = 80, wSign = 0x2b, fSign = 0x2b } = {}) {
   const b = new Uint8Array(20);
@@ -151,7 +157,7 @@ function doses(steps, ms = 0) {
   const d = new DoseDetector(); const out = []; let t = 0;
   for (const [w, n] of steps) for (let i = 0; i < n; i++) {
     const e = d.push(parseWeightPacket(packet({ ms, weight: Math.abs(w), wSign: w < 0 ? 0x2d : 0x2b })), t);
-    if (e) out.push(e.weight);
+    if (e) out.push(e.type === "dose" ? e.weight : e.type);
     t += 100;
   }
   return out;
@@ -166,6 +172,14 @@ assert.deepEqual(doses([[0, 10], [17.6, 10], [-60, 10], [17.6, 10], [17.5, 10], 
 assert.deepEqual(doses([[17.5, 10], [0, 10], [-77.5, 10]]), []);
 assert.deepEqual(doses([[0, 10], [40.2, 10], [-60, 10]]), []);
 assert.deepEqual(doses([[0, 10], [17.5, 50]]), []);
+// "away" comes one time, 3 s after the lift.
+assert.deepEqual(doses([[0, 10], [17.5, 10], [-60, 29]]), [17.5]);
+assert.deepEqual(doses([[0, 10], [17.5, 10], [-60, 80]]), [17.5, "away"]);
+// Cup back within 3 s: no "away" until it is lifted again. Same if it comes back empty.
+assert.deepEqual(doses([[0, 10], [17.6, 10], [-60, 20], [17.5, 50], [-60, 40]]), [17.6, 17.5, "away"]);
+assert.deepEqual(doses([[0, 10], [17.5, 10], [-60, 20], [0, 50], [-60, 40]]), [17.5, "away"]);
+// Empty cup lifted with no dose: no "away".
+assert.deepEqual(doses([[0, 10], [-60, 50]]), []);
 // Timer running (shot in auto mode): no dose.
 assert.deepEqual(doses([[0, 10], [17.5, 10], [-60, 10]], 5000), []);
 
