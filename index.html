@@ -147,8 +147,9 @@ function onPacket(event) {
   if (ev) {
     if (ev.type === "start") { $("shot").textContent = "Shot running..."; log("shot start"); }
     else {
-      $("shot").textContent = `Shot end: ${ev.seconds.toFixed(1)} s, ${ev.weight.toFixed(1)} g`;
-      log(`shot end: ${ev.seconds.toFixed(1)} s, ${ev.weight.toFixed(1)} g`);
+      const msg = `${ev.seconds.toFixed(1)} s, ${ev.weight.toFixed(1)} g settled, ${ev.weightAtStop.toFixed(1)} g at stop`;
+      $("shot").textContent = `Shot end: ${msg}`;
+      log(`shot end: ${msg}`);
     }
   }
 }
