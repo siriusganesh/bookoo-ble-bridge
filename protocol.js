@@ -155,3 +155,53 @@ export class ShotDetector {
     return { type: "end", seconds: samples[i][0] / 1000, weight, timerSeconds };
   }
 }
+
+// Captures the bean dose in weight mode: cup on, zero, pour, trim, lift the cup.
+//
+// The dose is the last weight that stayed still for stableMs before the cup was
+// lifted. Lift: the weight falls below -liftGrams, because the scale was zeroed
+// with the cup on it. A new lift replaces the dose.
+// In auto mode the scale tares itself, so a cup reads 0 before it is lifted and
+// gives no dose. A running timer or a packet gap clears the held weight.
+//
+// push() returns null or { type: "dose", weight }.
+export class DoseDetector {
+  constructor({ stableMs = 500, minGrams = 5, maxGrams = 30, liftGrams = 5, maxGapMs = 2000 } = {}) {
+    this.stableMs = stableMs;
+    this.minGrams = minGrams;
+    this.maxGrams = maxGrams;
+    this.liftGrams = liftGrams;
+    this.maxGapMs = maxGapMs;
+    this.reset();
+  }
+
+  reset() {
+    this.held = null;         // last still weight in the dose range
+    this.stillWeight = null;
+    this.stillSince = null;
+    this.lastNow = null;
+  }
+
+  push(packet, nowMs) {
+    if (packet.checksumOk === false) return null;
+    if (packet.ms > 0 || (this.lastNow !== null && nowMs - this.lastNow > this.maxGapMs)) this.reset();
+    this.lastNow = nowMs;
+    if (packet.ms > 0) return null;
+
+    if (packet.weight < -this.liftGrams) {
+      const weight = this.held;
+      this.held = null;
+      this.stillSince = null;
+      return weight === null ? null : { type: "dose", weight };
+    }
+    // The scale resolution is 0.1 g, but some packets read 0.01 g low (28.09 for 28.1).
+    if (this.stillSince === null || Math.abs(packet.weight - this.stillWeight) > 0.05) {
+      this.stillSince = nowMs;
+      this.stillWeight = packet.weight;
+    } else if (nowMs - this.stillSince >= this.stableMs) {
+      const w = Math.round(packet.weight * 10) / 10;
+      this.held = w >= this.minGrams && w <= this.maxGrams ? w : null;
+    }
+    return null;
+  }
+}

@@ -1,6 +1,6 @@
 // Run: node test.mjs
 import assert from "node:assert/strict";
-import { buildCommand, parseWeightPacket, xorChecksum, ShotDetector, COMMANDS } from "./protocol.js";
+import { buildCommand, parseWeightPacket, xorChecksum, ShotDetector, DoseDetector, COMMANDS } from "./protocol.js";
 
 // Command checksum: 03 0A 01 00 00 -> 03^0A^01 = 08
 assert.deepEqual(Array.from(buildCommand(COMMANDS.tare)), [0x03, 0x0a, 0x01, 0x00, 0x00, 0x08]);
@@ -145,5 +145,28 @@ for (const resumeRunning of [false, true]) {
   f9(packet());
   assert.equal(ev9[1].timerSeconds, 10);
 }
+
+// Dose capture. Each step is [weight, number of packets], 10 packets per second.
+function doses(steps, ms = 0) {
+  const d = new DoseDetector(); const out = []; let t = 0;
+  for (const [w, n] of steps) for (let i = 0; i < n; i++) {
+    const e = d.push(parseWeightPacket(packet({ ms, weight: Math.abs(w), wSign: w < 0 ? 0x2d : 0x2b })), t);
+    if (e) out.push(e.weight);
+    t += 100;
+  }
+  return out;
+}
+// Cup 60 g, zero, overfill, trim 18.2 > 17.6 > 17.4 > 17.5, lift.
+assert.deepEqual(doses([[60, 20], [0, 20], [9, 1], [18.2, 10], [17.6, 10], [17.4, 10], [17.5, 10], [-60, 20]]), [17.5]);
+// A short touch of the cup before the lift is not taken as the dose.
+assert.deepEqual(doses([[0, 10], [17.5, 10], [22, 3], [8.3, 1], [-60, 10]]), [17.5]);
+// Cup put back, trimmed again, lifted again: second dose. Then an empty cup: no dose.
+assert.deepEqual(doses([[0, 10], [17.6, 10], [-60, 10], [17.6, 10], [17.5, 10], [-60, 10], [0, 10], [-60, 10]]), [17.6, 17.5]);
+// Zeroed again with beans in the cup, out of range, or not lifted: no dose.
+assert.deepEqual(doses([[17.5, 10], [0, 10], [-77.5, 10]]), []);
+assert.deepEqual(doses([[0, 10], [40.2, 10], [-60, 10]]), []);
+assert.deepEqual(doses([[0, 10], [17.5, 50]]), []);
+// Timer running (shot in auto mode): no dose.
+assert.deepEqual(doses([[0, 10], [17.5, 10], [-60, 10]], 5000), []);
 
 console.log("all tests passed");

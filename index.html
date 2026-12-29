@@ -32,7 +32,7 @@
 </style>
 </head>
 <body>
-<h1>Bookoo BLE Bridge <span class="mono" style="font-size:12px;color:var(--mute)">v5</span></h1>
+<h1>Bookoo BLE Bridge <span class="mono" style="font-size:12px;color:var(--mute)">v6</span></h1>
 <pre id="loaderr" class="mono bad" style="white-space:pre-wrap;margin:0"></pre>
 <script>
 window.addEventListener("error", function (e) {
@@ -71,6 +71,14 @@ window.addEventListener("unhandledrejection", function (e) {
   <button data-cmd="tareAndStart" disabled>Tare and start</button>
 </div>
 
+<h2>Result</h2>
+<div class="grid" style="grid-template-columns:1fr 1fr 1fr">
+  <div class="cell"><b id="rdose">-</b><span>dose (g)</span></div>
+  <div class="cell"><b id="ryield">-</b><span>yield (g)</span></div>
+  <div class="cell"><b id="rtime">-</b><span>time (s)</span></div>
+</div>
+<p class="mono" style="color:var(--mute)">Dose: weight mode, cup on, zero, fill, wait 0.5 s, lift the cup. Shot: auto mode.</p>
+
 <h2>Shot detector</h2>
 <p class="mono" id="shot">No shot yet.</p>
 <div class="row">
@@ -89,8 +97,8 @@ window.addEventListener("unhandledrejection", function (e) {
 <script type="module">
 import {
   SERVICE_UUID_128, WEIGHT_CHAR_UUID_128, COMMAND_CHAR_UUID_128, COMMANDS,
-  buildCommand, parseWeightPacket, toHex, ShotDetector,
-} from "./protocol.js?v=5";
+  buildCommand, parseWeightPacket, toHex, ShotDetector, DoseDetector,
+} from "./protocol.js?v=6";
 
 const $ = (id) => document.getElementById(id);
 $("status").textContent = "Script loaded. Not connected.";
@@ -99,6 +107,8 @@ const logLines = [];
 let device = null, cmdChar = null, weightChar = null;
 let packets = 0, badSum = 0, windowStart = 0, windowCount = 0, rawShown = 0;
 const detector = new ShotDetector();
+const doseDetector = new DoseDetector();
+let doseUsed = false; // true after a shot used the dose; the next shot start clears it
 
 // Raw log: one row at most every CSV_INTERVAL_MS. Time is UTC, same clock as the text log.
 const CSV_INTERVAL_MS = 500;
@@ -159,6 +169,13 @@ function onPacket(event) {
     csvRows.push([new Date().toISOString().slice(11, 23), p.seconds.toFixed(3), p.weight.toFixed(2), p.flow.toFixed(2), p.checksumOk ? 1 : 0].join(","));
     $("csvstat").textContent = `CSV rows: ${csvRows.length}`;
   }
+  const dose = doseDetector.push(p, now);
+  if (dose) {
+    doseUsed = false;
+    $("rdose").textContent = dose.weight.toFixed(1);
+    $("ryield").textContent = $("rtime").textContent = "-";
+    log(`dose: ${dose.weight.toFixed(1)} g`);
+  }
   const ev = detector.push(p, now);
   if (ev) {
     let msg;
@@ -168,6 +185,14 @@ function onPacket(event) {
     else msg = `shot incomplete: no packets for ${(ev.gapMs / 1000).toFixed(1)} s after ${ev.timerSeconds.toFixed(1)} s, no result`;
     $("shot").textContent = ev.type === "start" ? "Shot running..." : msg;
     $("next").disabled = ev.type === "start";
+    if (ev.type === "start") {
+      if (doseUsed) { $("rdose").textContent = "-"; doseUsed = false; }
+      $("ryield").textContent = $("rtime").textContent = "-";
+    } else if (ev.type === "end") {
+      $("ryield").textContent = ev.weight.toFixed(1);
+      $("rtime").textContent = ev.seconds.toFixed(1);
+    }
+    if (ev.type === "end" || ev.type === "incomplete") doseUsed = true;
     log(msg);
   }
 }
@@ -199,7 +224,7 @@ $("connect").addEventListener("click", async () => {
     step = "startNotifications";
     log("step: startNotifications");
     await weightChar.startNotifications();
-    packets = badSum = windowCount = rawShown = 0; windowStart = performance.now(); detector.reset();
+    packets = badSum = windowCount = rawShown = 0; windowStart = performance.now(); detector.reset(); doseDetector.reset();
     setConnected(true);
     $("status").textContent = `Connected to ${device.name || "scale"}.`;
     log("notifications started");
