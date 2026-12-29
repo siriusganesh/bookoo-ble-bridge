@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bookoo BLE Bridge</title>
+<style>
+  :root { --navy: #14213d; --red: #c8102e; --line: #d9dde5; --bg: #fff; --fg: #14213d; --mute: #5b6475; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0e1422; --fg: #e8ecf5; --line: #2a3350; --mute: #9aa4bb; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; padding-bottom: env(safe-area-inset-bottom);
+         background: var(--bg); color: var(--fg); font: 15px/1.4 Verdana, system-ui, sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  h2 { font-size: 13px; margin: 18px 0 6px; text-transform: uppercase; letter-spacing: .05em; color: var(--mute); }
+  button { min-height: 44px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--navy);
+           background: var(--navy); color: #fff; font: inherit; }
+  button.alt { background: transparent; color: var(--fg); border-color: var(--line); }
+  button:disabled { opacity: .4; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .mono { font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace; font-size: 13px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .cell { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .cell b { display: block; font-size: 22px; }
+  .cell span { color: var(--mute); font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 3px 0; vertical-align: top; }
+  td:first-child { color: var(--mute); width: 38%; }
+  #log { height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px; white-space: pre-wrap; word-break: break-all; }
+  .ok { color: #1a7f37; } .bad { color: var(--red); }
+</style>
+</head>
+<body>
+<h1>Bookoo BLE Bridge</h1>
+
+<h2>Environment</h2>
+<table class="mono" id="env"></table>
+
+<h2>Connection</h2>
+<div class="row">
+  <button id="connect">Connect scale</button>
+  <button id="disconnect" class="alt" disabled>Disconnect</button>
+</div>
+<p id="status" class="mono">Not connected.</p>
+
+<h2>Live data</h2>
+<div class="grid">
+  <div class="cell"><b id="weight">-</b><span>weight (g)</span></div>
+  <div class="cell"><b id="timer">-</b><span>timer (s)</span></div>
+  <div class="cell"><b id="flow">-</b><span>flow (g/s)</span></div>
+  <div class="cell"><b id="battery">-</b><span>battery (%)</span></div>
+</div>
+<p class="mono" id="stats">Packets: 0, bad checksum: 0, rate: - /s</p>
+
+<h2>Commands</h2>
+<div class="row">
+  <button data-cmd="tare" disabled>Tare</button>
+  <button data-cmd="startTimer" disabled>Start timer</button>
+  <button data-cmd="stopTimer" disabled>Stop timer</button>
+  <button data-cmd="resetTimer" disabled>Reset timer</button>
+  <button data-cmd="tareAndStart" disabled>Tare and start</button>
+</div>
+
+<h2>Shot detector</h2>
+<p class="mono" id="shot">No shot yet.</p>
+
+<h2>Log</h2>
+<div id="log" class="mono"></div>
+<div class="row" style="margin-top:8px">
+  <button id="copy" class="alt">Copy log</button>
+  <button id="clear" class="alt">Clear log</button>
+</div>
+
+<script type="module">
+import {
+  SERVICE_UUID, WEIGHT_CHAR_UUID, COMMAND_CHAR_UUID, COMMANDS,
+  buildCommand, parseWeightPacket, toHex, ShotDetector,
+} from "./protocol.js";
+
+const $ = (id) => document.getElementById(id);
+const logEl = $("log");
+const logLines = [];
+let device = null, cmdChar = null, weightChar = null;
+let packets = 0, badSum = 0, windowStart = 0, windowCount = 0, rawShown = 0;
+const detector = new ShotDetector();
+
+function log(msg) {
+  const line = `${new Date().toISOString().slice(11, 23)} ${msg}`;
+  logLines.push(line);
+  logEl.textContent += line + "\n";
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function envRow(k, v, cls = "") {
+  $("env").insertAdjacentHTML("beforeend", `<tr><td>${k}</td><td class="${cls}"></td></tr>`);
+  $("env").lastElementChild.lastElementChild.textContent = v;
+}
+envRow("navigator.bluetooth", "bluetooth" in navigator ? "present" : "missing", "bluetooth" in navigator ? "ok" : "bad");
+envRow("secure context", String(window.isSecureContext), window.isSecureContext ? "ok" : "bad");
+envRow("standalone", String(window.navigator.standalone === true || matchMedia("(display-mode: standalone)").matches));
+envRow("user agent", navigator.userAgent);
+
+function setConnected(on) {
+  $("connect").disabled = on;
+  $("disconnect").disabled = !on;
+  document.querySelectorAll("[data-cmd]").forEach((b) => (b.disabled = !on));
+}
+
+function onPacket(event) {
+  const bytes = new Uint8Array(event.target.value.buffer.slice(0));
+  const p = parseWeightPacket(bytes);
+  packets++; windowCount++;
+  if (!p) { log(`unparsed (${bytes.length} bytes): ${toHex(bytes)}`); return; }
+  if (!p.checksumOk) badSum++;
+  if (rawShown < 5) { rawShown++; log(`raw: ${toHex(bytes)} signs w=${p.weightSignByte} f=${p.flowSignByte}`); }
+  $("weight").textContent = p.weight.toFixed(2);
+  $("timer").textContent = p.seconds.toFixed(1);
+  $("flow").textContent = p.flow.toFixed(2);
+  $("battery").textContent = p.battery;
+  const now = performance.now();
+  if (now - windowStart >= 1000) {
+    $("stats").textContent = `Packets: ${packets}, bad checksum: ${badSum}, rate: ${(windowCount * 1000 / (now - windowStart)).toFixed(1)} /s`;
+    windowStart = now; windowCount = 0;
+  }
+  const ev = detector.push(p, now);
+  if (ev) {
+    if (ev.type === "start") { $("shot").textContent = "Shot running..."; log("shot start"); }
+    else {
+      $("shot").textContent = `Shot end: ${ev.seconds.toFixed(1)} s, ${ev.weight.toFixed(1)} g`;
+      log(`shot end: ${ev.seconds.toFixed(1)} s, ${ev.weight.toFixed(1)} g`);
+    }
+  }
+}
+
+$("connect").addEventListener("click", async () => {
+  try {
+    if (!("bluetooth" in navigator)) throw new Error("Web Bluetooth is not available in this browser.");
+    $("status").textContent = "Choose the scale in the picker...";
+    device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SERVICE_UUID] });
+    log(`selected: ${device.name || "(no name)"} id=${device.id}`);
+    device.addEventListener("gattserverdisconnected", () => { setConnected(false); $("status").textContent = "Disconnected."; log("disconnected"); });
+    $("status").textContent = "Connecting...";
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    weightChar = await service.getCharacteristic(WEIGHT_CHAR_UUID);
+    cmdChar = await service.getCharacteristic(COMMAND_CHAR_UUID);
+    weightChar.addEventListener("characteristicvaluechanged", onPacket);
+    await weightChar.startNotifications();
+    packets = badSum = windowCount = rawShown = 0; windowStart = performance.now(); detector.reset();
+    setConnected(true);
+    $("status").textContent = `Connected to ${device.name || "scale"}.`;
+    log("notifications started");
+  } catch (e) {
+    $("status").textContent = `Error: ${e.name}: ${e.message}`;
+    log(`error: ${e.name}: ${e.message}`);
+  }
+});
+
+$("disconnect").addEventListener("click", () => { if (device && device.gatt.connected) device.gatt.disconnect(); });
+
+document.querySelectorAll("[data-cmd]").forEach((btn) => btn.addEventListener("click", async () => {
+  try {
+    const bytes = buildCommand(COMMANDS[btn.dataset.cmd]);
+    await cmdChar.writeValue(bytes);
+    log(`sent ${btn.dataset.cmd}: ${toHex(bytes)}`);
+  } catch (e) { log(`command error: ${e.name}: ${e.message}`); }
+}));
+
+$("copy").addEventListener("click", async () => {
+  const text = `${[...$("env").rows].map((r) => r.innerText.replace("\t", ": ")).join("\n")}\n\n${logLines.join("\n")}`;
+  try { await navigator.clipboard.writeText(text); log("log copied"); } catch (e) { log(`copy failed: ${e.message}`); }
+});
+$("clear").addEventListener("click", () => { logLines.length = 0; logEl.textContent = ""; });
+</script>
+</body>
+</html>
