@@ -67,65 +67,91 @@ export function parseWeightPacket(bytes) {
 
 // Detects start and end of a shot from the packet stream.
 //
+// Verified on a real scale in auto mode (2026-12-29): the timer runs on for about
+// 1 s after the flow stops. Then the scale tares itself and reports time 0 and
+// weight 0 while its display holds the result. So the result must come from the
+// packets before the timer goes to 0.
+//
 // Start: the timer value rises.
-// Stop: the timer stops rising. In auto mode the Mini holds the result on its
-// display but reports time 0 in its packets after it stops, so the shot time is
-// the last running timer value, not the value in the packet that shows the stop.
-// End: after the stop, the weight stays within weightTolerance for holdMs.
-// The end event carries two weights, so the yield choice can be made later:
-//   weightAtStop: weight in the last packet with a rising timer
-//   weight: settled weight at the end of the hold (includes any drips)
+// End: the timer drops (auto mode), or it stays frozen while the weight stays
+// within weightTolerance for holdMs (timer stopped by hand).
+//
+// push() returns null or one of these events:
+//   start:      ms, weight
+//   end:        seconds (end of flow), weight (yield), timerSeconds (last timer value)
+//   short:      timerSeconds. The timer stopped before minShotSeconds.
+//   incomplete: gapMs, timerSeconds. No packets for more than maxGapMs. No result.
+// End of flow: the first packet from which the weight stays within flowTolerance of the yield.
 // Times use the packet arrival clock passed in as nowMs.
 export class ShotDetector {
-  constructor({ holdMs = 2000, weightTolerance = 0.1, minShotSeconds = 5 } = {}) {
+  constructor({ holdMs = 2000, weightTolerance = 0.1, minShotSeconds = 5, maxGapMs = 2000, flowTolerance = 0.2 } = {}) {
     this.holdMs = holdMs;
     this.weightTolerance = weightTolerance;
     this.minShotSeconds = minShotSeconds;
+    this.maxGapMs = maxGapMs;
+    this.flowTolerance = flowTolerance;
     this.reset();
   }
 
   reset() {
-    this.running = false;
+    this.samples = null;     // [ms, weight] while the timer rises; null when no shot is running
     this.lastMs = null;
-    this.runMs = 0;          // last timer value seen while it was rising
-    this.runWeight = null;   // weight in that packet
-    this.settleSince = null; // when the weight last became still after the stop
+    this.lastNow = null;
+    this.waitForDrop = false; // after a gap: ignore the rest of that shot
+    this.settleSince = null;  // when the weight last became still with a frozen timer
     this.settleWeight = null;
   }
 
   // Returns an event object or null.
   push(packet, nowMs) {
-    let event = null;
+    if (packet.checksumOk === false) return null;
+    const gapMs = this.lastNow === null ? 0 : nowMs - this.lastNow;
     const rising = this.lastMs !== null && packet.ms > this.lastMs;
-
-    if (!this.running) {
-      if (rising) {
-        this.running = true;
-        this.runMs = packet.ms;
-        this.runWeight = packet.weight;
-        this.settleSince = null;
-        event = { type: "start", ms: packet.ms, weight: packet.weight };
-      }
-    } else if (rising) {
-      // Timer is running (again). Cancel any settle in progress.
-      this.runMs = packet.ms;
-      this.runWeight = packet.weight;
-      this.settleSince = null;
-    } else if (this.lastMs !== null) {
-      // Timer is not rising: frozen, or reset to 0 by the scale.
-      if (this.settleSince === null || Math.abs(packet.weight - this.settleWeight) > this.weightTolerance) {
-        this.settleSince = nowMs;
-        this.settleWeight = packet.weight;
-      } else if (nowMs - this.settleSince >= this.holdMs) {
-        this.running = false;
-        this.settleSince = null;
-        const seconds = this.runMs / 1000;
-        if (seconds >= this.minShotSeconds) {
-          event = { type: "end", seconds, weight: packet.weight, weightAtStop: this.runWeight };
-        }
-      }
-    }
+    const dropped = this.lastMs !== null && packet.ms < this.lastMs;
     this.lastMs = packet.ms;
-    return event;
+    this.lastNow = nowMs;
+
+    if (this.samples && gapMs > this.maxGapMs) {
+      const timerSeconds = this.samples[this.samples.length - 1][0] / 1000;
+      this.samples = null;
+      this.waitForDrop = packet.ms !== 0;
+      return { type: "incomplete", gapMs, timerSeconds };
+    }
+    if (this.waitForDrop) {
+      if (dropped) this.waitForDrop = false;
+      return null;
+    }
+    if (rising) {
+      this.settleSince = null;
+      if (this.samples) {
+        this.samples.push([packet.ms, packet.weight]);
+        return null;
+      }
+      this.samples = [[packet.ms, packet.weight]];
+      return { type: "start", ms: packet.ms, weight: packet.weight };
+    }
+    if (!this.samples) return null;
+    if (dropped) return this.finish();
+
+    // Timer is frozen above 0.
+    if (this.settleSince === null || Math.abs(packet.weight - this.settleWeight) > this.weightTolerance) {
+      this.settleSince = nowMs;
+      this.settleWeight = packet.weight;
+      return null;
+    }
+    return nowMs - this.settleSince >= this.holdMs ? this.finish() : null;
+  }
+
+  finish() {
+    const samples = this.samples;
+    this.samples = null;
+    this.settleSince = null;
+    const [lastMs, weight] = samples[samples.length - 1];
+    const timerSeconds = lastMs / 1000;
+    if (timerSeconds < this.minShotSeconds) return { type: "short", timerSeconds };
+    // Go back from the end to the first packet that is still at the yield weight.
+    let i = samples.length - 1;
+    while (i > 0 && Math.abs(samples[i - 1][1] - weight) <= this.flowTolerance) i--;
+    return { type: "end", seconds: samples[i][0] / 1000, weight, timerSeconds };
   }
 }

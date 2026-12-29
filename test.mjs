@@ -49,16 +49,17 @@ for (let i = 0; i < 30; i++) feed(28000, endW);           // still 3 s
 assert.equal(events.length, 2);
 assert.equal(events[0].type, "start");
 assert.equal(events[1].type, "end");
-assert.equal(events[1].seconds, 28);
+assert.equal(events[1].timerSeconds, 28);
+assert.equal(events[1].seconds, 27.9); // 0.13 g per packet: 27.9 s is the first within 0.2 g
 assert.ok(Math.abs(events[1].weight - endW) < 0.01);
 
-// A short timer blip under minShotSeconds must not produce an end event.
+// A short timer blip under minShotSeconds gives "short", not "end".
 const d2 = new ShotDetector(); const ev2 = []; now = 0;
 const feed2 = (ms, w) => { const e = d2.push(parseWeightPacket(packet({ ms, weight: w })), now); if (e) ev2.push(e); now += 100; };
 for (let i = 0; i < 5; i++) feed2(0, 5);
 for (let i = 1; i <= 10; i++) feed2(i * 100, 5);
 for (let i = 0; i < 30; i++) feed2(1000, 5);
-assert.deepEqual(ev2.map((e) => e.type), ["start"]);
+assert.deepEqual(ev2.map((e) => e.type), ["start", "short"]);
 
 // Auto mode ends with the scale reporting time 0 while it flashes the result.
 // Shot time must come from the last running timer value (14.2 s), not from 0.
@@ -70,19 +71,18 @@ assert.deepEqual(ev2.map((e) => e.type), ["start"]);
   for (let i = 0; i < 40; i++) f3(0, 170.4 + (i < 5 ? i * 0.05 : 0.2)); // reset to 0, small drip, then still
   assert.deepEqual(ev3.map((e) => e.type), ["start", "end"]);
   assert.equal(ev3[1].seconds, 14.2);
-  assert.ok(Math.abs(ev3[1].weightAtStop - 170.4) < 0.01);
-  assert.ok(Math.abs(ev3[1].weight - 170.6) < 0.01);
+  assert.ok(Math.abs(ev3[1].weight - 170.4) < 0.01);
 }
 
-// Weight still moving by more than 0.1 g after the stop delays the end.
+// Frozen timer: weight still moving by more than 0.1 g delays the end.
 {
   const d4 = new ShotDetector(); const ev4 = []; now = 0;
   const f4 = (ms, w) => { const e = d4.push(parseWeightPacket(packet({ ms, weight: w })), now); if (e) ev4.push(e); now += 100; };
   for (let i = 0; i < 5; i++) f4(0, 0);
   for (let i = 1; i <= 100; i++) f4(i * 100, i * 0.3);
-  for (let i = 0; i < 15; i++) f4(0, 30 + i * 0.3);             // keeps rising 1.5 s: no end yet
+  for (let i = 0; i < 30; i++) f4(10000, 30 + i * 0.3);         // keeps rising 3 s: no end yet
   assert.equal(ev4.filter((e) => e.type === "end").length, 0);
-  for (let i = 0; i < 30; i++) f4(0, 34.5);                     // then settles
+  for (let i = 0; i < 30; i++) f4(10000, 38.7);                 // then settles
   assert.equal(ev4.filter((e) => e.type === "end").length, 1);
 }
 
@@ -107,6 +107,43 @@ assert.deepEqual(ev2.map((e) => e.type), ["start"]);
   const d6 = new ShotDetector(); now = 0; let any = false;
   for (let i = 0; i < 300; i++) { if (d6.push(parseWeightPacket(packet({ ms: 0, weight: i * 0.2 })), now)) any = true; now += 100; }
   assert.equal(any, false);
+}
+
+// Real scale, auto mode, 2026-12-29: end of a water pour, sampled every 0.5 s [timer s, weight g].
+// The scale reports 0 s and 0 g after the stop with the glass still in place.
+{
+  const real = [[0, 0], [1.1, 3.7], [5.5, 46.7], [10, 90.5], [13.9, 125.7], [14.5, 131.6], [15, 136.6], [15.6, 138.3], [16.1, 138.3], [0, 0], [0, 0]];
+  const d7 = new ShotDetector(); const ev7 = []; now = 0;
+  for (const [s, w] of real) { const e = d7.push(parseWeightPacket(packet({ ms: Math.round(s * 1000), weight: w })), now); if (e) ev7.push(e); now += 500; }
+  assert.deepEqual(ev7[1], { type: "end", seconds: 15.6, weight: 138.3, timerSeconds: 16.1 });
+  assert.equal(ev7.length, 2);
+}
+
+// Packets stop for more than 2 s: incomplete, and the rest of that shot gives no event. The next shot works.
+for (const resumeRunning of [false, true]) {
+  const d8 = new ShotDetector(); const ev8 = []; now = 0;
+  const f8 = (ms, w) => { const e = d8.push(parseWeightPacket(packet({ ms, weight: w })), now); if (e) ev8.push(e); now += 100; };
+  f8(0, 0);
+  for (let i = 1; i <= 98; i++) f8(i * 100, i * 0.8);
+  now += 5000;
+  if (resumeRunning) for (let i = 150; i <= 200; i++) f8(i * 100, i * 0.8);
+  for (let i = 0; i < 30; i++) f8(0, 0);
+  assert.deepEqual(ev8.map((e) => e.type), ["start", "incomplete"]);
+  for (let i = 1; i <= 80; i++) f8(i * 100, i * 0.5);
+  f8(0, 0);
+  assert.deepEqual(ev8.map((e) => e.type), ["start", "incomplete", "start", "end"]);
+}
+
+// A packet with a bad checksum has no effect on the result.
+{
+  const d9 = new ShotDetector(); const ev9 = []; now = 0;
+  const f9 = (b) => { const e = d9.push(parseWeightPacket(b), now); if (e) ev9.push(e); now += 100; };
+  f9(packet());
+  for (let i = 1; i <= 100; i++) f9(packet({ ms: i * 100, weight: i * 0.4 }));
+  const corrupt = packet({ ms: 9000000, weight: 40 }); corrupt[19] ^= 0xff;
+  f9(corrupt);
+  f9(packet());
+  assert.equal(ev9[1].timerSeconds, 10);
 }
 
 console.log("all tests passed");
