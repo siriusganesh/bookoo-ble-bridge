@@ -5,6 +5,12 @@ export const SERVICE_UUID = 0x0ffe;
 export const WEIGHT_CHAR_UUID = 0xff11;
 export const COMMAND_CHAR_UUID = 0xff12;
 
+// Full 128-bit forms. Some WebKit-based BLE browsers do not accept short numeric UUIDs.
+export const uuid128 = (n) => `0000${n.toString(16).padStart(4, "0")}-0000-1000-8000-00805f9b34fb`;
+export const SERVICE_UUID_128 = uuid128(SERVICE_UUID);
+export const WEIGHT_CHAR_UUID_128 = uuid128(WEIGHT_CHAR_UUID);
+export const COMMAND_CHAR_UUID_128 = uuid128(COMMAND_CHAR_UUID);
+
 export const COMMANDS = {
   tare: 0x01,
   startTimer: 0x04,

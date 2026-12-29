@@ -74,7 +74,7 @@
 
 <script type="module">
 import {
-  SERVICE_UUID, WEIGHT_CHAR_UUID, COMMAND_CHAR_UUID, COMMANDS,
+  SERVICE_UUID_128, WEIGHT_CHAR_UUID_128, COMMAND_CHAR_UUID_128, COMMANDS,
   buildCommand, parseWeightPacket, toHex, ShotDetector,
 } from "./protocol.js";
 
@@ -90,6 +90,16 @@ function log(msg) {
   logLines.push(line);
   logEl.textContent += line + "\n";
   logEl.scrollTop = logEl.scrollHeight;
+}
+
+// Bluefy may throw values that are not Error objects. Describe whatever arrives.
+function describeError(e) {
+  const parts = [`type=${typeof e}`];
+  if (e && e.name) parts.push(`name=${e.name}`);
+  if (e && e.message) parts.push(`message=${e.message}`);
+  try { parts.push(`string=${String(e)}`); } catch (_) {}
+  try { parts.push(`json=${JSON.stringify(e, Object.getOwnPropertyNames(Object(e)))}`); } catch (_) {}
+  return parts.join(" ");
 }
 
 function envRow(k, v, cls = "") {
@@ -134,26 +144,39 @@ function onPacket(event) {
 }
 
 $("connect").addEventListener("click", async () => {
+  let step = "start";
   try {
     if (!("bluetooth" in navigator)) throw new Error("Web Bluetooth is not available in this browser.");
+    step = "requestDevice";
     $("status").textContent = "Choose the scale in the picker...";
-    device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SERVICE_UUID] });
+    log("step: requestDevice");
+    device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SERVICE_UUID_128] });
     log(`selected: ${device.name || "(no name)"} id=${device.id}`);
     device.addEventListener("gattserverdisconnected", () => { setConnected(false); $("status").textContent = "Disconnected."; log("disconnected"); });
+    step = "gatt.connect";
     $("status").textContent = "Connecting...";
+    log("step: gatt.connect");
     const server = await device.gatt.connect();
-    const service = await server.getPrimaryService(SERVICE_UUID);
-    weightChar = await service.getCharacteristic(WEIGHT_CHAR_UUID);
-    cmdChar = await service.getCharacteristic(COMMAND_CHAR_UUID);
+    step = "getPrimaryService";
+    log("step: getPrimaryService");
+    const service = await server.getPrimaryService(SERVICE_UUID_128);
+    step = "getCharacteristic weight";
+    log("step: getCharacteristic weight");
+    weightChar = await service.getCharacteristic(WEIGHT_CHAR_UUID_128);
+    step = "getCharacteristic command";
+    log("step: getCharacteristic command");
+    cmdChar = await service.getCharacteristic(COMMAND_CHAR_UUID_128);
     weightChar.addEventListener("characteristicvaluechanged", onPacket);
+    step = "startNotifications";
+    log("step: startNotifications");
     await weightChar.startNotifications();
     packets = badSum = windowCount = rawShown = 0; windowStart = performance.now(); detector.reset();
     setConnected(true);
     $("status").textContent = `Connected to ${device.name || "scale"}.`;
     log("notifications started");
   } catch (e) {
-    $("status").textContent = `Error: ${e.name}: ${e.message}`;
-    log(`error: ${e.name}: ${e.message}`);
+    $("status").textContent = `Failed at ${step}. See log.`;
+    log(`error at ${step}: ${describeError(e)}`);
   }
 });
 
@@ -164,7 +187,7 @@ document.querySelectorAll("[data-cmd]").forEach((btn) => btn.addEventListener("c
     const bytes = buildCommand(COMMANDS[btn.dataset.cmd]);
     await cmdChar.writeValue(bytes);
     log(`sent ${btn.dataset.cmd}: ${toHex(bytes)}`);
-  } catch (e) { log(`command error: ${e.name}: ${e.message}`); }
+  } catch (e) { log(`command error: ${describeError(e)}`); }
 }));
 
 $("copy").addEventListener("click", async () => {
