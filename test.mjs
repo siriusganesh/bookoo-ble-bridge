@@ -1,6 +1,6 @@
 // Run: node test.mjs
 import assert from "node:assert/strict";
-import { buildCommand, parseWeightPacket, xorChecksum, ShotDetector, DoseDetector, COMMANDS, MODES } from "./protocol.js";
+import { buildCommand, parseWeightPacket, xorChecksum, ShotDetector, DoseTracker, COMMANDS, MODES } from "./protocol.js";
 
 // Command checksum: 03 0A 01 00 00 -> 03^0A^01 = 08
 assert.deepEqual(Array.from(buildCommand(COMMANDS.tare)), [0x03, 0x0a, 0x01, 0x00, 0x00, 0x08]);
@@ -152,35 +152,36 @@ for (const resumeRunning of [false, true]) {
   assert.equal(ev9[1].timerSeconds, 10);
 }
 
-// Dose capture. Each step is [weight, number of packets], 10 packets per second.
-function doses(steps, ms = 0) {
-  const d = new DoseDetector(); const out = []; let t = 0;
+// Dose tracking. Each step is [weight, number of packets], 10 packets per second. Returns ready at the end.
+function dose(steps, ms = 0) {
+  const d = new DoseTracker(); let t = 0;
   for (const [w, n] of steps) for (let i = 0; i < n; i++) {
-    const e = d.push(parseWeightPacket(packet({ ms, weight: Math.abs(w), wSign: w < 0 ? 0x2d : 0x2b })), t);
-    if (e) out.push(e.type === "dose" ? e.weight : e.type);
+    d.push(parseWeightPacket(packet({ ms, weight: Math.abs(w), wSign: w < 0 ? 0x2d : 0x2b })), t);
     t += 100;
   }
-  return out;
+  return d.ready;
 }
-// Cup 60 g, zero, overfill, trim 18.2 > 17.6 > 17.4 > 17.5, lift.
-assert.deepEqual(doses([[60, 20], [0, 20], [9, 1], [18.2, 10], [17.6, 10], [17.4, 10], [17.5, 10], [-60, 20]]), [17.5]);
-// A short touch of the cup before the lift is not taken as the dose.
-assert.deepEqual(doses([[0, 10], [17.5, 10], [22, 3], [8.3, 1], [-60, 10]]), [17.5]);
-// Cup put back, trimmed again, lifted again: second dose. Then an empty cup: no dose.
-assert.deepEqual(doses([[0, 10], [17.6, 10], [-60, 10], [17.6, 10], [17.5, 10], [-60, 10], [0, 10], [-60, 10]]), [17.6, 17.5]);
-// Zeroed again with beans in the cup, out of range, or not lifted: no dose.
-assert.deepEqual(doses([[17.5, 10], [0, 10], [-77.5, 10]]), []);
-assert.deepEqual(doses([[0, 10], [40.2, 10], [-60, 10]]), []);
-assert.deepEqual(doses([[0, 10], [17.5, 50]]), []);
-// "away" comes one time, 3 s after the lift.
-assert.deepEqual(doses([[0, 10], [17.5, 10], [-60, 29]]), [17.5]);
-assert.deepEqual(doses([[0, 10], [17.5, 10], [-60, 80]]), [17.5, "away"]);
-// Cup back within 3 s: no "away" until it is lifted again. Same if it comes back empty.
-assert.deepEqual(doses([[0, 10], [17.6, 10], [-60, 20], [17.5, 50], [-60, 40]]), [17.6, 17.5, "away"]);
-assert.deepEqual(doses([[0, 10], [17.5, 10], [-60, 20], [0, 50], [-60, 40]]), [17.5, "away"]);
-// Empty cup lifted with no dose: no "away".
-assert.deepEqual(doses([[0, 10], [-60, 50]]), []);
-// Timer running (shot in auto mode): no dose.
-assert.deepEqual(doses([[0, 10], [17.5, 10], [-60, 10]], 5000), []);
+const trim = [[60, 20], [0, 20], [9, 1], [18.2, 10], [17.6, 10], [17.4, 10], [17.5, 10]];
+assert.equal(dose(trim), 17.5);                                     // cup on the scale
+assert.equal(dose([...trim, [-60, 200]]), 17.5);                    // lifted for 20 s
+assert.equal(dose([...trim, [17.6, 3]]), null);                     // changed, not steady yet
+assert.equal(dose([...trim, [22, 3], [8.3, 1], [-60, 10]]), 17.5);  // touched just before the lift
+assert.equal(dose([...trim, [-60, 100], [17.2, 10]]), 17.2);        // lifted, trimmed, put back
+assert.equal(dose([...trim, [-60, 20], [0, 50]]), 17.5);            // empty cup put back
+assert.equal(dose([...trim, [0, 10]]), null);                       // zeroed with beans in the cup
+assert.equal(dose([...trim, [0, 10], [-77.5, 10]]), null);
+assert.equal(dose([[0, 10], [40.2, 10], [-60, 10]]), null);         // out of range
+assert.equal(dose([[0, 10], [-60, 50]]), null);                     // empty cup lifted
+assert.equal(dose(trim, 5000), null);                               // timer running
+{
+  // A packet gap keeps a lifted dose and drops one that was on the scale. capture() clears it.
+  for (const [last, want] of [[-60, 17.5], [17.5, null]]) {
+    const d = new DoseTracker(); let t = 0;
+    const f = (w, n) => { for (let i = 0; i < n; i++) { d.push(parseWeightPacket(packet({ weight: Math.abs(w), wSign: w < 0 ? 0x2d : 0x2b })), t); t += 100; } };
+    f(0, 10); f(17.5, 10); f(last, 5); t += 30000; f(last, 1);
+    assert.equal(d.ready, want);
+    if (want) { assert.equal(d.capture(), want); assert.equal(d.ready, null); }
+  }
+}
 
 console.log("all tests passed");

@@ -32,7 +32,7 @@
 </style>
 </head>
 <body>
-<h1>Bookoo BLE Bridge <span class="mono" style="font-size:12px;color:var(--mute)">v7</span></h1>
+<h1>Bookoo BLE Bridge <span class="mono" style="font-size:12px;color:var(--mute)">v8</span></h1>
 <pre id="loaderr" class="mono bad" style="white-space:pre-wrap;margin:0"></pre>
 <script>
 window.addEventListener("error", function (e) {
@@ -77,10 +77,12 @@ window.addEventListener("unhandledrejection", function (e) {
   <div class="cell"><b id="ryield">-</b><span>yield (g)</span></div>
   <div class="cell"><b id="rtime">-</b><span>time (s)</span></div>
 </div>
-<p class="mono" id="step" style="color:var(--mute)">Tap Weigh beans to start.</p>
+<p class="mono" id="steady" style="color:var(--mute)">No steady dose (5 to 30 g).</p>
 <div class="row">
-  <button id="weigh" disabled>Weigh beans</button>
+  <button id="capture" disabled>Capture dose</button>
+  <button data-cmd="tare" class="alt" disabled>Zero</button>
 </div>
+<p class="mono" id="mode" style="color:var(--mute)">Mode asked for: none</p>
 
 <h2>Shot detector</h2>
 <p class="mono" id="shot">No shot yet.</p>
@@ -100,8 +102,8 @@ window.addEventListener("unhandledrejection", function (e) {
 <script type="module">
 import {
   SERVICE_UUID_128, WEIGHT_CHAR_UUID_128, COMMAND_CHAR_UUID_128, COMMANDS, MODES,
-  buildCommand, parseWeightPacket, toHex, ShotDetector, DoseDetector,
-} from "./protocol.js?v=7";
+  buildCommand, parseWeightPacket, toHex, ShotDetector, DoseTracker,
+} from "./protocol.js?v=8";
 
 const $ = (id) => document.getElementById(id);
 $("status").textContent = "Script loaded. Not connected.";
@@ -110,8 +112,9 @@ const logLines = [];
 let device = null, cmdChar = null, weightChar = null;
 let packets = 0, badSum = 0, windowStart = 0, windowCount = 0, rawShown = 0;
 const detector = new ShotDetector();
-const doseDetector = new DoseDetector();
-let weighing = false; // true from Weigh beans until the page asks for auto mode or a shot starts
+const LIFT_GRAMS = 5;
+const doseTracker = new DoseTracker({ liftGrams: LIFT_GRAMS });
+let afterShot = false; // true from the shot end until the espresso cup is lifted
 let doseUsed = false; // true after a shot used the dose; the next shot start clears it
 
 // Raw log: one row at most every CSV_INTERVAL_MS. Time is UTC, same clock as the text log.
@@ -143,14 +146,15 @@ function envRow(k, v, cls = "") {
 envRow("navigator.bluetooth", "bluetooth" in navigator ? "present" : "missing", "bluetooth" in navigator ? "ok" : "bad");
 envRow("secure context", String(window.isSecureContext), window.isSecureContext ? "ok" : "bad");
 envRow("standalone", String(window.navigator.standalone === true || matchMedia("(display-mode: standalone)").matches));
+envRow("wake lock", "wakeLock" in navigator ? "present" : "missing", "wakeLock" in navigator ? "ok" : "bad");
 envRow("user agent", navigator.userAgent);
 
 function setConnected(on) {
   $("connect").disabled = on;
   $("disconnect").disabled = !on;
   $("next").disabled = true;
-  $("weigh").disabled = !on;
-  weighing = false;
+  $("capture").disabled = true;
+  afterShot = false;
   document.querySelectorAll("[data-cmd]").forEach((b) => (b.disabled = !on));
 }
 
@@ -175,16 +179,14 @@ function onPacket(event) {
     csvRows.push([new Date().toISOString().slice(11, 23), p.seconds.toFixed(3), p.weight.toFixed(2), p.flow.toFixed(2), p.checksumOk ? 1 : 0].join(","));
     $("csvstat").textContent = `CSV rows: ${csvRows.length}`;
   }
-  const dose = doseDetector.push(p, now);
-  if (dose && dose.type === "away" && weighing) {
-    weighing = false;
-    setMode("auto", "Dose saved. Asked for auto mode. Pull the shot.");
-  }
-  if (dose && dose.type === "dose") {
-    doseUsed = false;
-    $("rdose").textContent = dose.weight.toFixed(1);
-    $("ryield").textContent = $("rtime").textContent = "-";
-    log(`dose: ${dose.weight.toFixed(1)} g`);
+  doseTracker.push(p, now);
+  showDoseState();
+  if (afterShot && p.checksumOk && p.ms === 0 && p.weight < -LIFT_GRAMS) {
+    // Espresso cup lifted. The scale tared itself after the shot, so a lift is negative.
+    afterShot = false;
+    doseTracker.reset();
+    $("next").disabled = true;
+    setMode("singleWeight");
   }
   const ev = detector.push(p, now);
   if (ev) {
@@ -195,16 +197,15 @@ function onPacket(event) {
     else msg = `shot incomplete: no packets for ${(ev.gapMs / 1000).toFixed(1)} s after ${ev.timerSeconds.toFixed(1)} s, no result`;
     $("shot").textContent = ev.type === "start" ? "Shot running..." : msg;
     $("next").disabled = ev.type === "start";
-    $("weigh").disabled = ev.type === "start"; // no mode change during a shot
     if (ev.type === "start") {
-      weighing = false;
+      afterShot = false;
       if (doseUsed) { $("rdose").textContent = "-"; doseUsed = false; }
       $("ryield").textContent = $("rtime").textContent = "-";
     } else if (ev.type === "end") {
       $("ryield").textContent = ev.weight.toFixed(1);
       $("rtime").textContent = ev.seconds.toFixed(1);
     }
-    if (ev.type === "end" || ev.type === "incomplete") doseUsed = true;
+    if (ev.type === "end" || ev.type === "incomplete") doseUsed = afterShot = true;
     log(msg);
   }
 }
@@ -218,7 +219,7 @@ $("connect").addEventListener("click", async () => {
     log("step: requestDevice");
     device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SERVICE_UUID_128] });
     log(`selected: ${device.name || "(no name)"} id=${device.id}`);
-    device.addEventListener("gattserverdisconnected", () => { setConnected(false); $("status").textContent = "Disconnected."; log("disconnected"); });
+    device.addEventListener("gattserverdisconnected", () => { setConnected(false); $("status").textContent = "Disconnected."; log("disconnected"); if (wakeLock) wakeLock.release(); });
     step = "gatt.connect";
     $("status").textContent = "Connecting...";
     log("step: gatt.connect");
@@ -236,10 +237,12 @@ $("connect").addEventListener("click", async () => {
     step = "startNotifications";
     log("step: startNotifications");
     await weightChar.startNotifications();
-    packets = badSum = windowCount = rawShown = 0; windowStart = performance.now(); detector.reset(); doseDetector.reset();
+    packets = badSum = windowCount = rawShown = 0; windowStart = performance.now(); detector.reset(); doseTracker.reset();
     setConnected(true);
     $("status").textContent = `Connected to ${device.name || "scale"}.`;
     log("notifications started");
+    await setMode("singleWeight");
+    keepAwake();
   } catch (e) {
     $("status").textContent = `Failed at ${step}. See log.`;
     log(`error at ${step}: ${describeError(e)}`);
@@ -256,25 +259,51 @@ document.querySelectorAll("[data-cmd]").forEach((btn) => btn.addEventListener("c
   } catch (e) { log(`command error: ${describeError(e)}`); }
 }));
 
-async function setMode(name, step) {
+async function setMode(name) {
   try {
     const bytes = buildCommand(COMMANDS.setMode, MODES[name]);
     await cmdChar.writeValue(bytes);
-    $("step").textContent = step;
+    $("mode").textContent = `Mode asked for: ${name}`;
     log(`sent mode ${name}: ${toHex(bytes)}`);
-    return true;
   } catch (e) {
-    $("step").textContent = `Mode change to ${name} failed. Use the scale button.`;
+    $("mode").textContent = `Mode change to ${name} failed. Use the scale button.`;
     log(`mode error: ${describeError(e)}`);
-    return false;
   }
 }
 
-$("weigh").addEventListener("click", async () => {
-  doseDetector.reset();
-  // Next shot sends 07, which would zero the scale with beans in the cup.
+$("capture").addEventListener("click", () => {
+  const dose = doseTracker.capture();
+  if (dose === null) return;
+  doseUsed = false;
+  // Next shot sends 07. In "ready" that starts a shot.
+  afterShot = false;
   $("next").disabled = true;
-  weighing = await setMode("singleWeight", "Cup on, zero, fill, wait 1 s, lift the cup.");
+  $("rdose").textContent = dose.toFixed(1);
+  $("ryield").textContent = $("rtime").textContent = "-";
+  log(`dose: ${dose.toFixed(1)} g`);
+  showDoseState();
+  setMode("auto");
+});
+
+function showDoseState() {
+  const g = doseTracker.ready;
+  $("capture").disabled = g === null;
+  $("steady").textContent = g === null ? "No steady dose (5 to 30 g)." : `Ready to capture: ${g.toFixed(1)} g`;
+}
+
+// Keep the screen on while connected. A locked phone stops the packets.
+let wakeLock = null;
+async function keepAwake() {
+  if (!("wakeLock" in navigator)) { log("wake lock: not supported"); return; }
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    log("wake lock: on");
+    wakeLock.addEventListener("release", () => log("wake lock: released"));
+  } catch (e) { log(`wake lock error: ${describeError(e)}`); }
+}
+// The browser releases the lock when the page is hidden.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && device && device.gatt.connected) keepAwake();
 });
 
 // Command 07 takes the scale from "automatic done" to "ready". In "ready" the same

@@ -161,72 +161,76 @@ export class ShotDetector {
   }
 }
 
-// Captures the bean dose in weight mode: cup on, zero, pour, trim, lift the cup.
+// Follows the bean dose in single weight mode: cup on, zero, fill, trim.
 //
-// The dose is the last weight that stayed still for stableMs before the cup was
-// lifted. Lift: the weight falls below -liftGrams, because the scale was zeroed
-// with the cup on it. A new lift replaces the dose.
-// In auto mode the scale tares itself, so a cup reads 0 before it is lifted and
-// gives no dose. A running timer or a packet gap clears the held weight.
-//
-// push() returns null or one of these events:
-//   dose: weight
-//   away: the cup stayed off the scale for awayMs after a dose. Sent one time per dose.
-export class DoseDetector {
-  constructor({ stableMs = 500, minGrams = 5, maxGrams = 30, liftGrams = 5, maxGapMs = 2000, awayMs = 3000 } = {}) {
+// ready is the dose that can be captured now, or null:
+//   cup on the scale: the weight, if it was still for stableMs and is in the dose range
+//   cup lifted: the last still weight before the lift. Lift: the weight falls below
+//   -liftGrams, because the scale was zeroed with the cup on it.
+// The page decides when the dose is final and calls capture().
+export class DoseTracker {
+  constructor({ stableMs = 500, minGrams = 5, maxGrams = 30, liftGrams = 5, maxGapMs = 2000 } = {}) {
     this.stableMs = stableMs;
     this.minGrams = minGrams;
     this.maxGrams = maxGrams;
     this.liftGrams = liftGrams;
     this.maxGapMs = maxGapMs;
-    this.awayMs = awayMs;
     this.reset();
   }
 
   reset() {
-    this.waitAway = false;    // a dose was sent, "away" was not
-    this.clearHold();
-  }
-
-  clearHold() {
-    this.awaySince = null;
     this.held = null;         // last still weight in the dose range
+    this.lifted = false;      // the cup was lifted after held was set
+    this.steady = false;      // the weight is still now
     this.stillWeight = null;
     this.stillSince = null;
     this.lastNow = null;
   }
 
+  get ready() {
+    return this.lifted || this.steady ? this.held : null;
+  }
+
+  // Returns the dose or null, and clears it.
+  capture() {
+    const weight = this.ready;
+    if (weight !== null) this.reset();
+    return weight;
+  }
+
   push(packet, nowMs) {
-    if (packet.checksumOk === false) return null;
-    if (packet.ms > 0) this.reset();
-    else if (this.lastNow !== null && nowMs - this.lastNow > this.maxGapMs) this.clearHold();
+    if (packet.checksumOk === false) return;
+    if (packet.ms > 0) { this.reset(); return; } // a shot is running
+    if (this.lastNow !== null && nowMs - this.lastNow > this.maxGapMs) {
+      this.steady = false;
+      this.stillSince = null;
+      if (!this.lifted) this.held = null;
+    }
     this.lastNow = nowMs;
-    if (packet.ms > 0) return null;
 
     if (packet.weight < -this.liftGrams) {
-      const weight = this.held;
-      this.held = null;
+      this.lifted = true;
+      this.steady = false;
       this.stillSince = null;
-      if (this.awaySince === null) this.awaySince = nowMs;
-      if (weight !== null) {
-        this.waitAway = true;
-        return { type: "dose", weight };
-      }
-      if (this.waitAway && nowMs - this.awaySince >= this.awayMs) {
-        this.waitAway = false;
-        return { type: "away" };
-      }
-      return null;
+      return;
     }
-    this.awaySince = null;
     // The scale resolution is 0.1 g, but some packets read 0.01 g low (28.09 for 28.1).
     if (this.stillSince === null || Math.abs(packet.weight - this.stillWeight) > 0.05) {
       this.stillSince = nowMs;
       this.stillWeight = packet.weight;
+      this.steady = false;
     } else if (nowMs - this.stillSince >= this.stableMs) {
+      this.steady = true;
       const w = Math.round(packet.weight * 10) / 10;
-      this.held = w >= this.minGrams && w <= this.maxGrams ? w : null;
+      if (w >= this.minGrams && w <= this.maxGrams) {
+        this.held = w;
+        this.lifted = false;
+      } else if (!(this.lifted && w < this.minGrams)) {
+        // Zeroed with beans in the cup, or out of range. An empty cup put back after
+        // a lift keeps the dose, because the beans can be in the grinder already.
+        this.held = null;
+        this.lifted = false;
+      }
     }
-    return null;
   }
 }
