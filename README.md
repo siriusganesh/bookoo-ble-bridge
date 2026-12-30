@@ -71,10 +71,16 @@ Captured from the log export of the Bookoo iOS app (3.8.5) while it was connecte
 ## Test steps
 
 1. Close the Bookoo phone app. The scale accepts one BLE connection.
-2. Turn on the scale. Use auto mode.
-3. Open the live page in Bluefy.
-4. Tap Connect scale and choose the scale.
-5. Pull a shot. Check the log.
+2. Turn on the scale and open the live page. On iPhone, use Bluefy.
+3. Tap Connect scale and choose the scale. The page sets single weight mode.
+4. Put the dosing cup on the scale and tap Zero.
+5. Add beans and trim. You can lift the cup and put it back.
+6. When the page shows "Ready to capture", tap Capture dose. The page saves the dose and sets auto mode.
+7. Put the espresso cup on the scale, wait for zero, and pull the shot. Do not lift the cup until the page shows the yield and time.
+8. Compare dose, yield and time with the scale display. The display shows whole seconds.
+9. Lift the espresso cup. The page sets single weight mode for the next dose.
+
+Capture dose accepts 5 to 30 g, and the weight must be still for 0.5 s. A shot under 5 s gives no result. If a false start occurs, tap Next shot to return the scale to ready.
 
 ## Pass criteria
 
